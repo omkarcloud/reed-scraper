@@ -33,9 +33,15 @@ Upstream surfaces (all on https://www.reed.co.uk):
       /courses/api/location/autocomplete?term=
 
 Blocks: none seen. Defensive handling only — a 403 / 429, or HTML where JSON
-is expected, sends the worker's new sessions through a sticky residential GB
-exit (config.reed_fallback_proxy()) for config.REED_BLOCK_COOLDOWN seconds,
-the same shape as the vinted / woolworths transports.
+is expected, moves the sessions one fallback step down for
+config.REED_BLOCK_COOLDOWN seconds: since 2026-11-11 first to the London gateway
+exit (config.REED_FALLBACK_EXIT = "gateway:gb", exit_gateway.py: a fresh
+gateway address on nearly every request; the numbers are in config.py's Reed
+block), and only when that is refused too to a sticky residential GB exit
+(config.REED_FALLBACK_PROXY_COUNTRY). A call the gateway keeps failing makes
+its LAST retry on the residential exit, for that call only. When the
+cooldown ends the next call is back on the server's own IP. The same shape
+as the vinted / woolworths / soundcloud transports.
 
 Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   ReedUpstreamError  transport failure / 5xx            — retryable
@@ -44,6 +50,7 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   ReedNotFound       404 / 410 / missing entity         — never retried
 """
 import json
+import fastjson
 import os
 import re
 import sys
@@ -54,7 +61,9 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
+from scraper_utils import debug, fanout, ladder, retry, sessions
 
 SITE = "https://www.reed.co.uk"
 IMPERSONATE = "chrome"
@@ -63,12 +72,12 @@ FANOUT_WORKERS = 12
 
 PAGE_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "accept-language": "en-GB,en;q=0.9",
+    "accept-language": egress.site_accept_language("reed"),
     "upgrade-insecure-requests": "1",
 }
 JSON_HEADERS = {
     "accept": "application/json, text/plain, */*",
-    "accept-language": "en-GB,en;q=0.9",
+    "accept-language": egress.site_accept_language("reed"),
     "x-requested-with": "XMLHttpRequest",
     "referer": SITE + "/",
 }
@@ -96,75 +105,106 @@ class ReedNotFound(NotFound):
 
 
 # ---- sessions ------------------------------------------------------------------
-# One curl session per worker thread. Direct egress by default; after a block
-# the thread's new sessions go through a sticky residential exit for a while.
+# One session per worker thread (egress.new_session: curl_cffi, or the gateway
+# exit's look-alike). Direct egress by default; after a block the sessions
+# move down the fallback steps (config.reed_fallback_exits(): the London gateway
+# exit, then a sticky residential exit) until `_fallback_until`, then go
+# back to direct.
 _local = threading.local()
 _fallback_until = 0.0
+_fallback_step = 1              # which fallback exit serves while the cooldown runs (1 = the first)
 _fallback_lock = threading.Lock()
 
 
-def _proxy_for_new_session():
+def _gateway_step(step):
+    """True when fallback step `step` is the gateway exit with another exit
+    configured behind it."""
+    exits = config.reed_fallback_exits()
+    return 0 < step < len(exits) and bool(config.gateway_exit(exits[step - 1]))
+
+
+def _step():
+    """The fallback step a session built NOW rides: 0 = the configured exit
+    (the server's own IP), 1, 2 = config.reed_fallback_proxy(step) while the
+    cooldown runs; one step past the gateway for the last retry of a call
+    (_retrying)."""
+    return ladder.current_step(_fallback_step, _fallback_until, _local, _gateway_step)
+
+
+def _proxy_for_new_session(step=None):
     forced = config.reed_proxy()
     if forced:
         return forced
-    if time.time() < _fallback_until:
-        return config.reed_fallback_proxy()
-    return None
+    step = _step() if step is None else step
+    return config.reed_fallback_proxy(step) if step else None
 
 
 def _session():
     sess = getattr(_local, "session", None)
+    step = _step()
+    if sess is not None and getattr(sess, "_reed_step", 0) != step:
+        # 2026-11-11: a session follows its step. Before, a thread that took a
+        # fallback exit during a cooldown stayed on it until that exit failed.
+        _drop_session()
+        sess = None
     if sess is None:
-        from curl_cffi import requests as curl_requests
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
-        proxy = _proxy_for_new_session()
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
+        # None (direct), a proxy URL, or the gateway exit ("gateway:gb")
+        exit = _proxy_for_new_session(step)
+        sess = egress.new_session(exit, impersonate=IMPERSONATE)
+        sess._reed_step = step
+        # a session on a country's exit ("gateway:gb", a GB residential port)
+        # announces that country's language; the others keep the
+        # module-level headers (the policy's first tier)
+        sess._reed_language = egress.accept_language(exit) if egress.exit_country(exit) else None
         _local.session = sess
     return sess
 
 
+def _exit_headers(sess, headers):
+    """`headers` with the Accept-Language of the session's exit."""
+    language = getattr(sess, "_reed_language", None)
+    return {**headers, "accept-language": language} if language else headers
+
+
 def _drop_session():
-    sess = getattr(_local, "session", None)
-    _local.session = None
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions.drop(_local)
 
 
 def _note_block():
-    global _fallback_until
-    if config.reed_fallback_proxy() is not None:
-        with _fallback_lock:
-            _fallback_until = time.time() + config.REED_BLOCK_COOLDOWN
+    """The exit this thread's session rides was refused: new sessions move
+    one fallback step down for a cooldown (own IP -> the gateway exit ->
+    residential; on the last step they stay there, each on a fresh exit)."""
+    global _fallback_until, _fallback_step
+    exits = config.reed_fallback_exits()
+    if not exits:
+        return
+    own = getattr(getattr(_local, "session", None), "_reed_step", _step())
+    if getattr(_local, "past_gateway", False) and own > (_fallback_step if time.time() < _fallback_until else 0):
+        # the exit borrowed behind the gateway for this call's last retry
+        # (_retrying) was refused: no verdict on the gateway, the step stays
+        return
+    step = min(own + 1, len(exits))
+    with _fallback_lock:
+        if time.time() >= _fallback_until or step > _fallback_step:
+            _fallback_step = step
+        _fallback_until = time.time() + config.REED_BLOCK_COOLDOWN
+    if len(exits) > 1:      # how often each step is refused is the number to watch
+        print(f"reed: exit refused, sessions on fallback step {_fallback_step} "
+              f"({exits[_fallback_step - 1]}) for {config.REED_BLOCK_COOLDOWN} s")
 
 
 def dump_debug(name, text):
-    dbg = os.environ.get("REED_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w", encoding="utf-8") as f:
-                f.write(text)
-        except OSError:
-            pass
+    debug.dump("REED_DEBUG_DIR", name, text, encoding="utf-8")
 
 
 # ---- requests --------------------------------------------------------------------
 
 def _retrying(fn):
-    last = None
-    for attempt in range(1, config.MAX_RETRIES + 1):
-        try:
-            return fn()
-        except ReedUpstreamError as e:          # includes ReedBlocked
-            last = e
-            _drop_session()
-        if attempt < config.MAX_RETRIES:
-            time.sleep(config.RETRY_BACKOFF * attempt)
-    raise last
+    """Run fn() under the shared retry policy, each retry on a fresh session
+    / exit. While the sessions are on the gateway exit step the LAST retry of
+    a call rides the next step (the residential exit), for that call only:
+    a gateway failure then costs latency, not the call."""
+    return retry.run_flagged(fn, config, ReedUpstreamError, lambda e: _drop_session(), _local)
 
 
 def clean_params(params):
@@ -195,7 +235,8 @@ def get_page(path, params=None, *, label=None, not_found_status=(404, 410)):
     def once():
         sess = _session()
         try:
-            resp = sess.get(_url(path), params=query, headers=PAGE_HEADERS, timeout=TIMEOUT, allow_redirects=True)
+            resp = sess.get(_url(path), params=query, headers=_exit_headers(sess, PAGE_HEADERS), timeout=TIMEOUT,
+                            allow_redirects=True)
         except Exception as e:
             raise ReedUpstreamError(f"request failed: {type(e).__name__}: {e}")
         finally:
@@ -240,7 +281,8 @@ def get_json(path, params=None, *, label=None, referer=None):
     def once():
         sess = _session()
         try:
-            resp = sess.get(_url(path), params=query, headers=headers, timeout=TIMEOUT, allow_redirects=True)
+            resp = sess.get(_url(path), params=query, headers=_exit_headers(sess, headers), timeout=TIMEOUT,
+                            allow_redirects=True)
         except Exception as e:
             raise ReedUpstreamError(f"request failed: {type(e).__name__}: {e}")
         finally:
@@ -281,7 +323,7 @@ def next_data(html):
     if not match:
         return None
     try:
-        return json.loads(match.group(1))
+        return fastjson.loads(match.group(1))
     except json.JSONDecodeError:
         return None
 
@@ -301,7 +343,7 @@ def init_blobs(html):
     out = {}
     for match in _INIT_RE.finditer(html or ""):
         try:
-            out[match.group(2)] = json.loads(match.group(3))
+            out[match.group(2)] = fastjson.loads(match.group(3))
         except json.JSONDecodeError:
             continue
     return out
@@ -312,34 +354,14 @@ _pool = ThreadPoolExecutor(max_workers=FANOUT_WORKERS, thread_name_prefix="reed"
 
 
 def run_parallel(fns):
-    if not fns:
-        return []
-    if len(fns) == 1:
-        return [fns[0]()]
-    futures = [_pool.submit(fn) for fn in fns]
-    return [f.result() for f in futures]
+    return fanout.on_pool(_pool, fns)
 
 
 def gather(mapping, optional=()):
     """{key: callable} in parallel -> {key: result}. Keys named in
     `optional` yield None instead of failing the set when they raise any
     scraper error (an enrichment must not sink the endpoint)."""
-    keys = list(mapping)
-
-    def guarded(key):
-        fn = mapping[key]
-        if key not in optional:
-            return fn
-
-        def run():
-            try:
-                return fn()
-            except (UpstreamError, BadRequest, NotFound):
-                return None
-        return run
-
-    results = run_parallel([guarded(k) for k in keys])
-    return dict(zip(keys, results))
+    return fanout.gather_optional(run_parallel, mapping, optional, (UpstreamError, BadRequest, NotFound))
 
 
 if __name__ == "__main__":

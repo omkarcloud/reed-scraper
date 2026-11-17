@@ -14,6 +14,7 @@ from marshmallow import ValidationError
 from reed import fetch, refs, schemas
 from reed import parsers as P
 from reed.jobs import applied_criteria, upstream_params
+from scraper_utils.testing import hosted_only
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
@@ -358,3 +359,79 @@ def test_value_helpers():
     assert P.working_option("NotSpecified") is None and P.working_option("onSite") == "on_site"
     assert P.pagination(2, 25, 60) == {"page": 2, "items_per_page": 25, "total_pages": 3, "total_count": 60}
     assert fetch.next_data("<html></html>") is None and fetch.init_blobs("") == {}
+
+
+# ---- egress: own IP -> the London gateway exit -> residential GB --------------------
+
+@hosted_only
+def test_block_fallback_walks_gateway_then_residential(monkeypatch):
+    import config
+    from reed import fetch
+    monkeypatch.setattr(config, "REED_PROXY_COUNTRY", None)
+    monkeypatch.setattr(config, "REED_FALLBACK_EXIT", "gateway:gb")
+    monkeypatch.setattr(config, "REED_FALLBACK_PROXY_COUNTRY", "gb")
+    monkeypatch.setattr(config, "RETRY_BACKOFF", 0)
+    monkeypatch.setattr(config, "MAX_RETRIES", 3)
+    monkeypatch.setattr(config, "residential_proxy", lambda country, states=None: f"http://resi-{country}:1")
+    monkeypatch.setattr(fetch, "_fallback_until", 0.0)
+    monkeypatch.setattr(fetch, "_fallback_step", 1)
+    assert config.reed_fallback_exits() == ["gateway:gb", "gb"]
+    assert config.reed_fallback_proxy() == "gateway:gb" and config.reed_fallback_proxy(2) == "http://resi-gb:1"
+
+    exits, answers, languages = [], {}, {}
+
+    class Resp:
+        def __init__(self, status):
+            self.status_code, self.text, self.url = status, "<html>ok</html>", "https://www.reed.co.uk/x"
+
+    class Sess:
+        def __init__(self, exit):
+            self.exit, self.cookies = exit, type("Jar", (), {"clear": lambda self: None})()
+
+        def get(self, url, **kw):
+            exits.append(self.exit)
+            languages[self.exit] = kw["headers"]["accept-language"]
+            status = answers.get(self.exit, 200)
+            if isinstance(status, Exception):
+                raise status
+            return Resp(status)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fetch.egress, "new_session", lambda exit, impersonate=None: Sess(exit))
+    fetch._drop_session()
+    # healthy: the server's own IP, no fallback
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits == [None]
+    # the own IP is refused: the retry and the next calls ride the gateway
+    del exits[:]
+    answers[None] = 403
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits == [None, "gateway:gb"]
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits[-1] == "gateway:gb" and fetch._fallback_step == 1
+    # the Accept-Language follows the exit: the London gateway speaks en-GB, the own IP as the module headers
+    assert languages["gateway:gb"] == fetch.egress.accept_language(country="gb") != languages[None]
+    assert languages[None] == fetch.PAGE_HEADERS["accept-language"]
+    # the gateway fails without a refusal: the call's last retry rides residential, the next call the gateway again
+    del exits[:]
+    answers["gateway:gb"] = RuntimeError("gateway timeout")
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits == ["gateway:gb", "gateway:gb", "http://resi-gb:1"]
+    assert fetch._fallback_step == 1
+    # the gateway is refused: residential for the cooldown
+    del exits[:]
+    answers["gateway:gb"] = 429
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits == ["gateway:gb", "http://resi-gb:1"]
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits[-1] == "http://resi-gb:1" and fetch._fallback_step == 2
+    # the cooldown over: back on the own IP
+    del exits[:]
+    answers.clear()
+    monkeypatch.setattr(fetch, "_fallback_until", 0.0)
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits == [None]
+    fetch._drop_session()
+    # no gateway configured: straight to residential, as before 2026-11-11
+    monkeypatch.setattr(config, "REED_FALLBACK_EXIT", None)
+    monkeypatch.setattr(fetch, "_fallback_step", 1)
+    del exits[:]
+    answers[None] = 403
+    assert fetch.get_html("/x") == "<html>ok</html>" and exits == [None, "http://resi-gb:1"]
+    fetch._drop_session()
+    monkeypatch.setattr(fetch, "_fallback_until", 0.0)

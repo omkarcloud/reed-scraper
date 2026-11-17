@@ -30,6 +30,16 @@ def reed_proxy():
     return os.environ.get("REED_PROXY") or None
 
 
-def reed_fallback_proxy():
+def reed_fallback_proxy(*args, **kwargs):
     """Proxy for a blocked worker (None = no fallback; see above)."""
     return None
+
+
+# ---- added by the sync: defaults for a direct run ----
+def gateway_exit(exit=None):
+    return None
+
+
+def reed_fallback_exits():
+    return ()
+
